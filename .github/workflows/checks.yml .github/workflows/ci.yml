@@ -1,0 +1,158 @@
+name: Fleet CI
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Supersede older runs on a PR; never cancel a default-branch run, so every merge is checked.
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Code Quality & Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      # uv's own interpreters only, never the runner image's python3, so CI
+      # runs the same patch release as the Macs.
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Python tooling - only if pyproject.toml exists
+      - name: Install uv
+        if: hashFiles('pyproject.toml') != ''
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          ignore-nothing-to-cache: true
+
+      - name: Set up Python
+        if: hashFiles('pyproject.toml') != ''
+        # No version: installs what .python-version names. Every Python repo
+        # carries the pin; without one, uv would take the newest release.
+        run: uv python install
+
+      - name: Install Dependencies
+        if: hashFiles('pyproject.toml') != ''
+        run: uv sync --all-extras --dev
+
+      - name: Lint (Black)
+        if: hashFiles('pyproject.toml') != ''
+        run: uv run black --check .
+
+      - name: Lint (Flake8)
+        if: hashFiles('pyproject.toml') != ''
+        run: uv run flake8 . --extend-exclude=.venv,venv,archive,ARCHIVE,node_modules --count --select=E9,F63,F7,F82 --show-source --statistics
+
+      - name: Type Check (MyPy)
+        if: hashFiles('pyproject.toml') != ''
+        run: |
+          # Check for Python files before running MyPy
+          if [ -d "src" ] && find src -name "*.py" -type f | grep -q .; then
+             uv run mypy src/ --ignore-missing-imports --exclude "archive|ARCHIVE"
+          elif find . -name "*.py" -type f -not -path "./.venv/*" -not -path "./venv/*" -not -path "./archive/*" -not -path "./ARCHIVE/*" -not -path "./node_modules/*" | grep -q .; then
+             uv run mypy . --ignore-missing-imports --exclude "tests|archive|ARCHIVE|.venv|venv|node_modules"
+          else
+             echo "No Python files found, skipping MyPy."
+          fi
+
+      - name: Test (Pytest)
+        if: hashFiles('pyproject.toml') != ''
+        run: |
+          # Skip if tests require local environment (marker file)
+          if [ -f ".ci-skip-tests" ]; then
+            echo "Tests skipped (.ci-skip-tests marker found)"
+          elif [ -d "tests" ] || [ -f "pytest.ini" ]; then
+            uv run pytest
+          else
+            echo "No tests found, skipping."
+          fi
+
+      # Trivy binary from its GitHub release, checked against the release's checksum
+      # file. setup-trivy (inside trivy-action) downloads the tarball from
+      # get.trivy.dev, which is NXDOMAIN since 2026-11-03 (aquasecurity/trivy#11537,
+      # aquasecurity/setup-trivy#42): curl exit 6. Installed outside the checkout so
+      # the scan of '.' does not see it.
+      - name: Install Trivy (GitHub release)
+        env:
+          TRIVY_VERSION: '0.70.0'
+        run: |
+          set -euo pipefail
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          tgz="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          sums="trivy_${TRIVY_VERSION}_checksums.txt"
+          dir="$RUNNER_TEMP/trivy-bin"
+          mkdir -p "$dir"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$tgz" "$base/$tgz"
+          curl -fsSL --retry 3 -o "$sums" "$base/$sums"
+          grep " ${tgz}\$" "$sums" | sha256sum -c -
+          tar -xzf "$tgz" -C "$dir" trivy
+          rm -f "$tgz" "$sums"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/trivy" --version
+
+      # Security scan - runs for ALL project types
+      - name: Security (Trivy)
+        # Pinned by commit SHA (trivy-action tags were force-pushed in March 2026).
+        # skip-setup-trivy: the binary comes from the step above. cache: 'false'
+        # skips the trivy-DB cache step, where a setup-trivy change rejects the
+        # $HOME-containing default path and fails the step.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          scan-type: 'fs'
+          scan-ref: '.'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+          cache: 'false'
+
+      # Node tooling - only if package-lock.json exists. After Trivy, so the scan sees
+      # the repository, not node_modules or the build output. Node 22 matches the
+      # deploy workflows. The build is `npm run ci:build` when the repo defines it (a
+      # build that needs no secrets), else the `npm run build` a deploy runs, so a
+      # dependency PR that breaks the site fails here instead of in the deploy.
+      - name: Set up Node
+        if: hashFiles('package-lock.json') != ''
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Node Dependencies
+        if: hashFiles('package-lock.json') != ''
+        run: npm ci
+
+      - name: Build (Node)
+        if: hashFiles('package-lock.json') != ''
+        run: |
+          # Last resort when no secret-free build exists (marker file)
+          if [ -f ".ci-skip-build" ]; then
+            echo "Build skipped (.ci-skip-build marker found)"
+            exit 0
+          fi
+          if [ "$(npm pkg get 'scripts.ci:build')" != "{}" ]; then
+            script="ci:build"
+          elif [ "$(npm pkg get scripts.build)" != "{}" ]; then
+            script="build"
+          else
+            echo "No build script, skipping."
+            exit 0
+          fi
+          # Tracked editor-rule symlinks (.cursorrules, .clinerules) have absolute
+          # targets that do not exist on the runner; next build stops on them.
+          find . -maxdepth 1 -xtype l -print -delete
+          npm run "$script"
